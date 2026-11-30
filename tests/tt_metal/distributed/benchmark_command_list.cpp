@@ -12,21 +12,21 @@
 #include <string>
 #include <vector>
 
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/experimental/command_list.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_run_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program_spec.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/tensor/mesh_tensor.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/execution/command_list.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/memory/tensor/mesh_tensor.hpp>
 
 #include "tests/tt_metal/tt_metal/api/metal2_host_api/test_helpers.hpp"
 
 namespace tt::tt_metal::experimental::bench {
 namespace {
 
-namespace m2 = tt::tt_metal::experimental;
+namespace m2 = tt::tt_metal;
 using namespace tt::tt_metal::distributed;
 using m2::test_helpers::BindTensorParameterToKernel;
 using m2::test_helpers::MakeMinimalGen1DMKernel;
@@ -76,7 +76,8 @@ m2::ProgramSpec make_spec(uint32_t index, bool tensor) {
 void kernel_main() {
     TensorAccessor accessor(tensor::io);
     volatile tt_l1_ptr uint32_t* destination = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::address));
-    destination[0] = accessor.get_bank_base_address();
+    // The raw base address is what the patch updates.
+    destination[0] = tensor_accessor::detail::TransferAccess::bank_base(accessor);
 }
 )"};
         BindTensorParameterToKernel(kernel, "io", "io");
@@ -122,7 +123,7 @@ BenchList make_list(MeshDevice& mesh_device, bool tensor, uint32_t num_programs,
         if (tensor) {
             spec.tensor_parameters = {m2::TensorParameter{.unique_id = m2::TensorParamName{"io"}, .spec = tensor_spec}};
         }
-        auto workload = m2::MakeMeshWorkloadFromSpec(mesh_device, spec);
+        distributed::MeshWorkload workload(mesh_device, spec);
         auto& program = workload.get_programs().begin()->second;
 
         m2::ProgramRunArgs::KernelRunArgs kernel_args{
@@ -138,7 +139,7 @@ BenchList make_list(MeshDevice& mesh_device, bool tensor, uint32_t num_programs,
             }
         }
         args.kernel_run_args = {kernel_args};
-        m2::SetProgramRunArgs(program, args);
+        program.set_program_run_args(args);
 
         CmdListParameters parameters;
         if (tensor) {
@@ -164,7 +165,7 @@ BenchList make_list(MeshDevice& mesh_device, bool tensor, uint32_t num_programs,
                 patches[1].common_runtime_args.emplace(name, i + 0x10001);
             }
         }
-        builder.add(workload, parameters);
+        builder.add(mesh_device.mesh_command_queue(0), workload, parameters);
     }
     return BenchList{std::move(tensors), builder.build(mesh_device.mesh_command_queue(0)), std::move(patches)};
 }

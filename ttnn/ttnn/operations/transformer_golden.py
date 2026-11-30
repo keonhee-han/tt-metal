@@ -927,7 +927,7 @@ def sparse_sdpa_golden(
     )
     if attention_sink is not None and attention_sink.shape[-1] == q.shape[1]:
         attention_sink = attention_sink.permute(0, 3, 1, 2)
-    return sparse_mla(q, kvpe, indices.to(torch.int64), scale, v_dim, attention_sink)
+    return sparse_mla(q, kvpe, indices.to(torch.int64), scale, v_dim, attention_sink).to(torch.bfloat16)
 
 
 def sparse_attention_ref_msa(
@@ -1765,6 +1765,7 @@ def chunk_gated_delta_rule_golden(
     chunk_size=64,
     use_qk_l2norm=False,
     output_head_major=False,
+    num_key_heads=None,  # flat-q/k head count for the device op; the golden only takes rank-4 inputs, so ignored
     **_,
 ):
     num_value_heads = v.shape[2]

@@ -1,0 +1,86 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Time the stages of the MoE-LLaVA demo without changing the demo.
+
+Wraps the demo's own methods with wall-clock timers, runs the demo unchanged, and prints time to
+first token, per-step decode time and tokens per second. All arguments after `--` go to the demo.
+
+    MESH_DEVICE=N150 python models/experimental/llava/tools/profile_demo.py --out profile_n150.json -- \\
+        --llm-backbone qwen-moe --use-ttnn-llm --image /path/to/image.jpg --max-tokens 24
+
+Written without access to a board: untested on hardware. Run it twice and keep the second run; the
+first includes kernel compilation and weight caching.
+"""
+
+import argparse
+import json
+import os
+import runpy
+import sys
+
+from models.experimental.llava.tools.timing import Recorder, format_summary, summarize
+
+
+def install(rec):
+    """Patch the timers in. Returns the list of hooks that could not be installed."""
+    from models.experimental.llava.tt.llava_model import LlavaModel
+    from models.experimental.llava.tt.llm_wrapper import LlavaLlmTransformer
+
+    missing = []
+    for name, label in (
+        ("_forward_single", "request"),
+        ("_encode_vision", "vision"),
+        ("_prepare_multimodal_embeddings", "embed_prep"),
+        ("_open_device", "device_open"),
+        ("_run_llm", "llm"),
+    ):
+        if not rec.wrap(LlavaModel, name, label):
+            missing.append(f"LlavaModel.{name}")
+
+    for name, label in (
+        ("ttnn_prefill_forward", "prefill_forward"),
+        ("process_output_prefill", "prefill_readout"),
+        ("prepare_inputs_decode", "decode_prepare"),
+        ("ttnn_decode_forward", "decode_forward"),
+        ("process_output_decode", "decode_readout"),
+    ):
+        # Wrap on the class that actually defines the method (the subclass or one of its bases).
+        owner = next((c for c in LlavaLlmTransformer.__mro__ if name in vars(c)), None)
+        if owner is None or not rec.wrap(owner, name, label):
+            missing.append(f"Transformer.{name}")
+    return missing
+
+
+def main():
+    argv = sys.argv[1:]
+    demo_args = []
+    if "--" in argv:
+        split = argv.index("--")
+        argv, demo_args = argv[:split], argv[split + 1 :]
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--out", default=None, help="Write the summary and raw events to this JSON file")
+    args = parser.parse_args(argv)
+
+    rec = Recorder()
+    missing = install(rec)
+    if missing:
+        print(f"[profile] could not hook: {', '.join(missing)}", file=sys.stderr)
+
+    sys.argv = ["demo_llava_full.py"] + demo_args
+    try:
+        runpy.run_module("models.experimental.llava.demo.demo_llava_full", run_name="__main__")
+    finally:
+        summary = summarize(rec)
+        summary["mesh_device"] = os.environ.get("MESH_DEVICE", "N300 (demo default)")
+        summary["demo_args"] = demo_args
+        print("\n" + format_summary(summary))
+        if args.out:
+            with open(args.out, "w") as f:
+                json.dump({"summary": summary, "events": rec.events}, f, indent=2)
+            print(f"[profile] wrote {args.out}")
+
+
+if __name__ == "__main__":
+    main()

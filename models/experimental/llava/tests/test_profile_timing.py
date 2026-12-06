@@ -4,7 +4,7 @@
 
 """CPU-only test of the profiling recorder (tools/timing.py). Needs no device.
 
-    pytest models/experimental/llava/tests/test_profile_timing.py
+pytest models/experimental/llava/tests/test_profile_timing.py
 """
 
 import importlib.util

@@ -109,15 +109,15 @@ def test_run_metadata_shape(tmp_path):
     assert set(meta) >= {"git_commit", "git_dirty", "mesh_device", "platform"}
 
 
-def _load_summarize_runs():
-    path = Path(__file__).parent.parent / "tools" / "summarize_runs.py"
-    spec = importlib.util.spec_from_file_location("llava_summarize_runs", path)
+def _load_tool(name):
+    path = Path(__file__).parent.parent / "tools" / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(f"llava_{name}", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
-def _write_run(path, stamp, ttft, step, commit="abc"):
+def _write_run(path, stamp, ttft, step, commit="abc", board="N150", error=None):
     import json
 
     summary = {
@@ -128,19 +128,21 @@ def _write_run(path, stamp, ttft, step, commit="abc"):
         "decode_step": {"median_s": step},
         "decode_step_excluding_first": {"median_s": step},
         "decode_tokens_per_s": 1.0 / step,
+        "error": error,
     }
-    meta = {
-        "timestamp_utc": stamp,
-        "git_commit": commit,
-        "mesh_device": "N150",
-        "image_sha256": "x",
-        "git_dirty": False,
-    }
+    meta = {"timestamp_utc": stamp, "git_commit": commit, "mesh_device": board, "image_sha256": "x", "git_dirty": False}
     path.write_text(json.dumps({"metadata": meta, "summary": summary, "events": []}))
 
 
-def test_summarize_runs(tmp_path):
-    sr = _load_summarize_runs()
+def test_last_stage():
+    rec = timing.Recorder()
+    assert timing.last_stage(rec) is None
+    rec.events += [("vision", 0.0, 1.0), ("prefill_forward", 5.0, 6.0), ("llm", 2.0, 9.0)]
+    assert timing.last_stage(rec) == "prefill_forward"
+
+
+def test_summarize_runs_one_board(tmp_path):
+    sr = _load_tool("summarize_runs")
     paths = []
     for i, (ttft, step) in enumerate([(30.0, 0.5), (17.0, 0.25), (19.0, 0.2)]):
         path = tmp_path / f"run{i}.json"
@@ -159,12 +161,41 @@ def test_summarize_runs(tmp_path):
     sr.main([str(p) for p in paths] + ["--write-results", str(results)])
     text = results.read_text()
     assert "old" not in text and "Time to first token" in text and text.endswith("tail\n")
+    assert "N300 against N150" not in text  # only one board present
+
+
+def test_summarize_runs_two_boards_and_failure(tmp_path):
+    sr = _load_tool("summarize_runs")
+    paths = []
+    specs = [
+        ("N150", "2026-01-01T00:00:00Z", 30.0, 0.50, None),
+        ("N150", "2026-01-02T00:00:00Z", 20.0, 0.40, None),
+        ("N150", "2026-01-03T00:00:00Z", 20.0, 0.40, None),
+        ("N300", "2026-01-04T00:00:00Z", 40.0, 0.50, None),
+        ("N300", "2026-01-05T00:00:00Z", 10.0, 0.25, None),
+        ("N300", "2026-01-06T00:00:00Z", 10.0, 0.25, None),
+        ("N300", "2026-01-07T00:00:00Z", 1.0, 9.0, {"type": "RuntimeError", "message": "boom", "last_stage": "llm"}),
+    ]
+    for i, (board, stamp, ttft, step, error) in enumerate(specs):
+        path = tmp_path / f"run{i}.json"
+        _write_run(path, stamp, ttft, step, board=board, error=error)
+        paths.append(path)
+    runs = sr.load_runs(paths)
+    groups = sr.by_board(runs)
+    assert list(groups) == ["N150", "N300"] and len(groups["N300"]) == 4
+    tables = {board: sr.table(group) for board, group in groups.items()}
+    compared = {row["title"]: row for row in sr.comparison(tables)}
+    assert abs(compared["Time to first token"]["speedup"] - 2.0) < 1e-9  # 20 s against 10 s
+    assert abs(compared["Decode throughput"]["speedup"] - 1.6) < 1e-9  # 2.5 against 4.0 tokens/s
+    text = sr.markdown(runs)
+    assert "N300 against N150" in text and "3 completed run(s) of 4" in text
+    assert "stopped in stage `llm`" in text  # the failed run is listed and left out of the figures
 
 
 def test_summarize_runs_refuses_single_run_and_flags_mixed_commits(tmp_path):
     import pytest
 
-    sr = _load_summarize_runs()
+    sr = _load_tool("summarize_runs")
     one = tmp_path / "one.json"
     _write_run(one, "2026-01-01T00:00:00Z", 17.0, 0.25)
     results = tmp_path / "RESULTS.md"
@@ -175,3 +206,32 @@ def test_summarize_runs_refuses_single_run_and_flags_mixed_commits(tmp_path):
     two = tmp_path / "two.json"
     _write_run(two, "2026-01-02T00:00:00Z", 18.0, 0.25, commit="def")
     assert any("commits" in w for w in sr.consistency_warnings(sr.load_runs([one, two])))
+
+
+def test_profile_boards_plan_and_failure_handling(tmp_path):
+    pb = _load_tool("profile_boards")
+    commands = pb.plan(["n150", "n300"], 2, tmp_path, ["--image", "x.jpg"])
+    assert [(d, i) for d, i, _, _ in commands] == [("n150", 1), ("n150", 2), ("n300", 1), ("n300", 2)]
+    assert commands[2][3][-5:] == ["--out", str(tmp_path / "profile_n300_1.json"), "--", "--image", "x.jpg"]
+    assert commands[2][3][commands[2][3].index("--device") + 1] == "n300"
+
+    calls = []
+
+    class Result:
+        def __init__(self, code):
+            self.returncode = code
+
+    def fake_run(cmd):
+        calls.append(cmd)
+        if "--out" in cmd:
+            out = Path(cmd[cmd.index("--out") + 1])
+            out.write_text("{}")
+            return Result(1 if "n300" in out.name else 0)  # two-chip runs fail but still leave a file
+        return Result(0)
+
+    code = pb.main(
+        ["--devices", "n150", "n300", "--runs", "1", "--out-dir", str(tmp_path), "--", "--image", "x"], fake_run
+    )
+    assert code == 0
+    assert len(calls) == 3  # one run per board, then the summary; the failure did not stop the sweep
+    assert calls[-1][2].endswith("summarize_runs") and len(calls[-1]) == 5

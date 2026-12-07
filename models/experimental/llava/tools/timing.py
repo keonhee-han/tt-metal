@@ -83,6 +83,13 @@ def run_metadata(script_args=None, image_path=None):
     return meta
 
 
+def last_stage(rec):
+    """Label of the most recently started event: where a failed run got to."""
+    if not rec.events:
+        return None
+    return max(rec.events, key=lambda event: event[1])[0]
+
+
 def _stats(values):
     if not values:
         return None

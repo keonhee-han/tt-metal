@@ -8,9 +8,11 @@ The existing tests compare only the final output (after 23 blocks). This runs th
 several depths and compares each with the matching PyTorch hidden state, so you can see whether the
 error grows steadily or jumps at one block. The device is reopened for every depth to free memory.
 
-    MESH_DEVICE=N150 python models/experimental/llava/tools/eval_clip_depth.py \\
-        --image /path/to/image.jpg --also-random --out clip_depth.json
-    MESH_DEVICE=N150 python models/experimental/llava/tools/eval_clip_depth.py --seed 0   # random input only
+    python models/experimental/llava/tools/eval_clip_depth.py --device n150 \\
+        --image /path/to/image.jpg --also-random --out clip_depth_n150.json
+    python models/experimental/llava/tools/eval_clip_depth.py --device n300 --seed 0   # random input only
+
+The vision encoder is replicated on two chips, not split, so n150 and n300 should agree closely.
 
 Written without access to a board: untested on hardware.
 """
@@ -84,7 +86,16 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--depths", default="1,4,8,12,16,20,23", help="Number of blocks to run, comma separated")
     parser.add_argument("--out", default=None, help="Write results to this JSON file")
+    parser.add_argument(
+        "--device",
+        choices=["n150", "n300"],
+        default=None,
+        help="Board to run on: n150 is one chip, n300 is two. Sets MESH_DEVICE. Default: MESH_DEVICE, else n300",
+    )
     args = parser.parse_args()
+    if args.device:
+        os.environ["MESH_DEVICE"] = args.device.upper()
+    os.environ.setdefault("MESH_DEVICE", "N300")
     depths = [int(d) for d in args.depths.split(",")]
     assert all(1 <= d <= NUM_LAYERS for d in depths), f"depths must be between 1 and {NUM_LAYERS}"
 

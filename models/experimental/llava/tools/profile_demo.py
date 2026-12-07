@@ -20,7 +20,7 @@ import os
 import runpy
 import sys
 
-from models.experimental.llava.tools.timing import Recorder, format_summary, summarize
+from models.experimental.llava.tools.timing import Recorder, format_summary, run_metadata, summarize
 
 
 def install(rec):
@@ -54,7 +54,8 @@ def install(rec):
 
 
 def main():
-    argv = sys.argv[1:]
+    full_args = sys.argv[1:]
+    argv = list(full_args)
     demo_args = []
     if "--" in argv:
         split = argv.index("--")
@@ -75,10 +76,14 @@ def main():
         summary = summarize(rec)
         summary["mesh_device"] = os.environ.get("MESH_DEVICE", "N300 (demo default)")
         summary["demo_args"] = demo_args
+        image = demo_args[demo_args.index("--image") + 1] if "--image" in demo_args[:-1] else None
+        metadata = run_metadata(script_args=full_args, image_path=image)
         print("\n" + format_summary(summary))
+        state = f"commit {metadata['git_commit']} (dirty: {metadata['git_dirty']})"
+        print(f"[profile] {state}, {metadata['timestamp_utc']}")
         if args.out:
             with open(args.out, "w") as f:
-                json.dump({"summary": summary, "events": rec.events}, f, indent=2)
+                json.dump({"metadata": metadata, "summary": summary, "events": rec.events}, f, indent=2)
             print(f"[profile] wrote {args.out}")
 
 

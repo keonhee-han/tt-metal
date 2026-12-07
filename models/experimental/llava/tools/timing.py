@@ -10,8 +10,13 @@ not where the device spends its time. Per-step totals are reliable; the split in
 """
 
 import functools
+import hashlib
+import os
+import platform
 import statistics
+import subprocess
 import time
+from datetime import datetime, timezone
 
 
 class Recorder:
@@ -43,6 +48,39 @@ class Recorder:
 
     def total(self, label):
         return sum(e - s for s, e in self.of(label))
+
+
+def _git(*args):
+    try:
+        out = subprocess.run(("git",) + args, capture_output=True, text=True, timeout=10, check=True)
+        return out.stdout.strip()
+    except Exception:
+        return None
+
+
+def run_metadata(script_args=None, image_path=None):
+    """What a saved result needs so someone else can tell which run it was. No hostname or user name."""
+    meta = {
+        "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "git_commit": _git("rev-parse", "HEAD"),
+        "git_dirty": None,
+        "mesh_device": os.environ.get("MESH_DEVICE"),
+        "platform": f"{platform.system()} {platform.machine()}, Python {platform.python_version()}",
+        "script_args": list(script_args or []),
+        "image_name": None,
+        "image_sha256": None,
+    }
+    status = _git("status", "--porcelain")
+    if status is not None:
+        meta["git_dirty"] = bool(status)
+    if image_path and os.path.isfile(image_path):
+        digest = hashlib.sha256()
+        with open(image_path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                digest.update(chunk)
+        meta["image_name"] = os.path.basename(image_path)
+        meta["image_sha256"] = digest.hexdigest()
+    return meta
 
 
 def _stats(values):
@@ -81,6 +119,7 @@ def summarize(rec):
     first_token_at = prefill_out[-1][1] if prefill_out else None
     out["prefill_s"] = (first_token_at - prefill_fwd[0][0]) if (prefill_fwd and first_token_at) else None
     out["time_to_first_token_s"] = (first_token_at - t0) if (t0 is not None and first_token_at) else None
+    out["first_token_breakdown"] = _first_token_breakdown(rec, out, llm, prefill_fwd)
 
     # One decode step = from one decode_prepare start to the next (or to the end of the last readout).
     steps = []
@@ -103,6 +142,25 @@ def summarize(rec):
     return out
 
 
+def _first_token_breakdown(rec, out, llm, prefill_fwd):
+    """Split time to first token into stages that do not overlap, each with its share of the total."""
+    total = out["time_to_first_token_s"]
+    if not total or out["llm_load_s"] is None:
+        return None
+    # The device is reopened inside the LLM stage, before the first prefill call. Count it once.
+    window = (llm[0][0], prefill_fwd[0][0])
+    reopen_in_llm = sum(e - s for s, e in rec.of("device_open") if window[0] <= s < window[1])
+    stages = [
+        ("vision", out["vision_s"] or 0.0),
+        ("host embedding prep", out["embed_prep_s"] or 0.0),
+        ("device reopen", reopen_in_llm),
+        ("model build and weight load", out["llm_load_s"] - reopen_in_llm),
+        ("prefill", out["prefill_s"] or 0.0),
+    ]
+    stages.append(("other", total - sum(seconds for _, seconds in stages)))
+    return [{"stage": name, "seconds": seconds, "percent": 100.0 * seconds / total} for name, seconds in stages]
+
+
 def format_summary(summary):
     def sec(value):
         return "n/a" if value is None else f"{value:8.3f} s"
@@ -116,6 +174,10 @@ def format_summary(summary):
         f"  prefill ({summary['prefill_chunks']} chunks):                        {sec(summary['prefill_s'])}",
         f"  time to first token (from request start):  {sec(summary['time_to_first_token_s'])}",
     ]
+    if summary.get("first_token_breakdown"):
+        lines.append("  time to first token, by stage:")
+        for row in summary["first_token_breakdown"]:
+            lines.append(f"    {row['stage']:28s} {row['seconds']:8.3f} s  {row['percent']:5.1f}%")
     titles = (("decode_step", "decode step, all"), ("decode_step_excluding_first", "decode step, without the first"))
     for key, title in titles:
         stats = summary[key]

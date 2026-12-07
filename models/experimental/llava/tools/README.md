@@ -1,6 +1,6 @@
 # Profiling and evaluation tools for MoE-LLaVA
 
-Two scripts for measuring the demo yourself. Neither changes the demo or the model code.
+Two scripts for measuring the demo yourself, and one that combines their saved runs. Neither changes the demo or the model code.
 
 **Both were written without access to a board and have not been run on hardware.** Expect to fix
 small things on first use. The timing logic is covered by a CPU-only test:
@@ -16,7 +16,7 @@ Wraps the demo's own methods with wall-clock timers, runs the demo unchanged, an
 - vision time, host embedding prep, device reopen
 - language-model build and weight load
 - prefill time and number of chunks
-- time to first token, from the start of the request
+- time to first token, from the start of the request, split by stage with percentages
 - decode time per step (median, mean, min, max) and tokens per second
 - where the host blocks inside a decode step (prepare, forward dispatch, readback)
 
@@ -48,16 +48,49 @@ depths and compares each with the matching PyTorch hidden state (class token dro
 and relative error per depth. It shows whether the error grows steadily or jumps at one block.
 
 ```bash
-MESH_DEVICE=N150 python models/experimental/llava/tools/eval_clip_depth.py --image /path/to/image.jpg --out clip_depth_image.json
+MESH_DEVICE=N150 python models/experimental/llava/tools/eval_clip_depth.py --image /path/to/image.jpg --also-random --out clip_depth.json
 ```
 
-```bash
-MESH_DEVICE=N150 python models/experimental/llava/tools/eval_clip_depth.py --seed 0 --out clip_depth_random.json
-```
+`--also-random` runs the real image and a seeded random input on the same encoder and prints the two
+curves side by side, with the average growth in relative error per block.
 
 - `--depths 1,4,8,12,16,20,23` chooses how many blocks to run (23 is what the demo uses).
 - The device is reopened for every depth, so it is slow but does not accumulate memory.
-- Run it on a real image and on the seeded random input: the difference between the two is a result.
+- The difference between the real image and the random input is itself a result.
+
+## 3. Several runs into one table: `summarize_runs.py`
+
+Every saved file records the commit, whether the tree was dirty, the time, the board and the image
+(name and SHA-256). `summarize_runs.py` combines several profiler runs and reports median, minimum,
+maximum and run count, for all runs and without the first (warm-up) run. It warns if the runs mix
+commits, boards or images. It needs no device.
+
+```bash
+python models/experimental/llava/tools/summarize_runs.py profile_n150_*.json --depth clip_depth.json
+```
+
+Add `--write-results models/experimental/llava/tools/RESULTS.md` to write the table into
+`RESULTS.md`. It refuses with fewer than two runs.
+
+## What each output reports
+
+| Output | Where |
+|---|---|
+| Board, commit, dirty flag, image, time of the run | `metadata` in every saved file; first line of the summary table |
+| Number of runs and their spread | `summarize_runs.py`: median, min, max, n |
+| Warm-up effect | `summarize_runs.py`: the "without the first run" column |
+| Time to first token and its stages | `profile_demo.py`: by stage, with percentages |
+| Prefill time and number of chunks | `profile_demo.py`: prefill line |
+| Decode speed | `profile_demo.py`: step time with and without the first step; tokens/s uses the median without it |
+| PCC and relative error per depth | `eval_clip_depth.py`: one row per depth |
+| Growth of the error with depth | `eval_clip_depth.py`: growth per block |
+| Real image against random input | `eval_clip_depth.py --also-random`: the two curves side by side |
+
+Per-step totals are wall clock and include the readback, so they reflect device time. The split
+inside a step is host-side only.
+
+Not reported: per-op time, a memory-bandwidth limit for the model, and anything about two chips
+unless the scripts are run there.
 
 ## Not included
 
